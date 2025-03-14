@@ -98,18 +98,19 @@ class DataLoaderClass:
 
 # Custom evaluation model for answer relevance/faithfulness/context relevancy
 class EvalClassifier(PreTrainedModel):
-    def __init__(self, config, task_type, backbone=None):
+    def __init__(self, config, task_type):
         super().__init__(config)
-        if backbone is not None:
-            self.model = backbone  # Use the provided backbone
-        else:
-            self.model = AutoModel.from_pretrained(config._name_or_path)  # Initialize a model without loading weights
 
+        # Load model architecture based on config (no weights)
+        self.model = AutoModel.from_pretrained(config._name_or_path) 
+
+        # Classification head
         self.classifier = nn.Sequential(
             nn.Linear(config.hidden_size, 256),
             nn.ReLU(),
-            nn.Linear(256, 2)  # Binary classification: relevant/faithful or not
+            nn.Linear(256, 2)  # Assuming binary classification
         )
+
         self.loss_fn = nn.CrossEntropyLoss()
         self.task_type = task_type
 

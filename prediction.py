@@ -8,12 +8,15 @@ import torch.nn.functional as F
 from tqdm import tqdm
 from train import EvalClassifier
 from train import DataLoaderClass
+from safetensors.torch import load_file as safe_load
+import os
+import csv
 
 
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 # Set random seed for reproducibility
-def set_random_seed(seed=100):
+def set_random_seed(seed=32):
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
     torch.backends.cudnn.deterministic = True
@@ -37,14 +40,16 @@ def load_and_process_data():
     return df
 
 def load_model_and_tokenizer(model_path, task_type):
-    """
-    Loads the fine-tuned model and tokenizer.
-    """
+    tokenizer = AutoTokenizer.from_pretrained("bert-large-uncased")
     config = AutoConfig.from_pretrained(model_path)
-    bert_backbone = AutoModel.from_pretrained("bert-large-uncased")
-    model = EvalClassifier(config, task_type=task_type, backbone=bert_backbone)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    model = EvalClassifier(config=config, task_type=task_type)
+
+    # Load safetensors weights
+    safetensor_path = os.path.join(model_path, "model.safetensors")
+    state_dict = safe_load(safetensor_path)
+    model.load_state_dict(state_dict)
     model.to(device)
+
     return model, tokenizer
 
 def predict_label(question, context, answer, task_type, model, tokenizer):
@@ -58,8 +63,10 @@ def predict_label(question, context, answer, task_type, model, tokenizer):
         logits = outputs['logits']
         probabilities = F.softmax(logits, dim=1)
         prediction = torch.argmax(probabilities, dim=1).item()
+    return probabilities[:, 1].item(), ("[[Yes]]" if prediction == 1 else "[[No]]")
+   
 
-    return "[[Yes]]" if prediction == 1 else "[[No]]"
+
 
 def main():
     parser = argparse.ArgumentParser(description="Prediction for different tasks")
@@ -87,13 +94,18 @@ def main():
     # Generate predictions directly in the main function
     logger.info("Generating predictions...")
     predictions = []
-    for _, row in tqdm(df.iterrows(), total=len(df), desc="Generating Predictions"):
-        prediction = predict_label(row["question"], row["context_v1_new"], row["answer"], args.task_type, model, tokenizer)
-        predictions.append(prediction)
+    with open(f"{args.task_type}-prediction-2.csv", mode='a', newline='') as file:
+        writer = csv.writer(file)
+        for _, row in tqdm(df.iterrows(), total=len(df), desc="Generating Predictions"):
+            yes_probability, prediction = predict_label(row["question"], row["context_v1_new"], row["poor_answer"], args.task_type, model, tokenizer)
 
-    # Count and display predictions
-    prediction_counts = Counter(predictions)
-    logger.info(f"Prediction counts: {dict(prediction_counts)}")
+            # Write the highest probability value to the CSV file
+            writer.writerow([yes_probability])  # Writing the probability value
+            predictions.append(prediction)
+
+        # Count and display predictions
+        prediction_counts = Counter(predictions)
+        logger.info(f"Prediction counts: {dict(prediction_counts)}")
 
 if __name__ == "__main__":
     main()
