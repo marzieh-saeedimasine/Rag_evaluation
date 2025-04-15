@@ -1,0 +1,6 @@
+model_name: "google/bigbird-roberta-base"
+batch_size: 2
+epochs: 30
+learning_rate: 5e-6
+max_length: 512
+openai_api_key: "Insert OpenAI API key here"

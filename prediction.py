@@ -1,111 +1,153 @@
 import torch
+import pandas as pd
+import numpy as np
 import argparse
 import logging
+import os
+import re
+import csv
+import random
 from collections import Counter
-from transformers import AutoModelForSequenceClassification, AutoTokenizer, AutoConfig, AutoModel
+from transformers import AutoTokenizer, AutoConfig
 from datasets import load_dataset
 import torch.nn.functional as F
+from torch.utils.data import Dataset, DataLoader
 from tqdm import tqdm
-from train import EvalClassifier
-from train import DataLoaderClass
+from data_loader import DataLoaderClass
 from safetensors.torch import load_file as safe_load
-import os
-import csv
+from train import EvalClassifier, load_config
+import nltk
+from nltk.corpus import stopwords
+from nltk.tokenize import word_tokenize
 
+# Load config
+config = load_config("config.yaml")
+MODEL_NAME = config["model_name"]
+MAX_LENGTH = config["max_length"]
+BATCH_SIZE = config["batch_size"]
+DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-
-# Set random seed for reproducibility
-def set_random_seed(seed=32):
+# Reproducibility
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
-    torch.backends.cudnn.deterministic = True
-    torch.backends.cudnn.benchmark = False
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+set_seed(42)
 
-# Logger setup for better debugging and info display
+# Logger
 def setup_logger():
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
     return logging.getLogger()
 
+# Format text
+def load_and_preprocess_data(data_path, task_type):
+    df = pd.read_csv(data_path)               
+    stop_words = set(stopwords.words("english"))
 
-def load_and_process_data():
-    """
-    Loads and preprocesses the WikiEval dataset.
-    """
-    dataset = load_dataset("explodinggradients/WikiEval")
-    data = dataset["train"]
-    df = data.to_pandas()
-    df["context_v1_new"] = df["context_v1"].apply(lambda x: x[0])
-    df["context_v2_new"] = df["context_v2"].apply(lambda x: x[0])
+    def format_text(row):
+        cleaned_doc = re.sub(r'\s+', ' ', row['context'].replace("\r", " ").replace("\t", " ").strip())
+        words = word_tokenize(cleaned_doc)
+        filtered_words = [word for word in words if word.lower() not in stop_words]
+        cleaned_doc = " ".join(filtered_words)
+        instruction = DataLoaderClass.get_instruction(task_type)
+        formatted_text = (
+            f"### Instruction:\n{instruction}\n"
+            f"### Question:\n{row['query']}\n"
+            f"### Document:\n{cleaned_doc}\n"
+            f"### Answer:\n{row['answer']}\n"
+        )
+        if row.get("response"):
+            formatted_text += f"### Response:\n{row['response']}\n"
+        return formatted_text
+
+    df["formatted_text"] = df.apply(format_text, axis=1)
     return df
 
+# Model/tokenizer
 def load_model_and_tokenizer(model_path, task_type):
-    tokenizer = AutoTokenizer.from_pretrained("bert-large-uncased")
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
     config = AutoConfig.from_pretrained(model_path)
     model = EvalClassifier(config=config, task_type=task_type)
-
-    # Load safetensors weights
-    safetensor_path = os.path.join(model_path, "model.safetensors")
-    state_dict = safe_load(safetensor_path)
+    state_dict = safe_load(os.path.join(model_path, "model.safetensors"))
     model.load_state_dict(state_dict)
-    model.to(device)
-
+    model.to(DEVICE)
     return model, tokenizer
 
-def predict_label(question, context, answer, task_type, model, tokenizer):
-    input_text = DataLoaderClass.format_text(question, context, answer, task_type=task_type)
-    encoding = tokenizer(input_text, return_tensors="pt", padding="max_length", truncation=True, max_length=512)
-    input_ids, attention_mask = encoding["input_ids"].to(device), encoding["attention_mask"].to(device)
+# Dataset for batching
+class InferenceDataset(Dataset):
+    def __init__(self, texts, tokenizer):
+        self.tokenizer = tokenizer
+        self.texts = texts
 
+    def __len__(self):
+        return len(self.texts)
+
+    def __getitem__(self, idx):
+        encoding = self.tokenizer(
+            self.texts[idx],
+            padding="max_length",
+            truncation=True,
+            max_length=MAX_LENGTH,
+            return_tensors="pt"
+        )
+        return {
+            "input_ids": encoding["input_ids"].squeeze(0),
+            "attention_mask": encoding["attention_mask"].squeeze(0)
+        }
+
+# Batched prediction
+def predict_batch(dataloader, model):
     model.eval()
+    all_probs = []
     with torch.no_grad():
-        outputs = model(input_ids, attention_mask=attention_mask)
-        logits = outputs['logits']
-        probabilities = F.softmax(logits, dim=1)
-        prediction = torch.argmax(probabilities, dim=1).item()
-    return probabilities[:, 1].item(), ("[[Yes]]" if prediction == 1 else "[[No]]")
-   
+        for batch in tqdm(dataloader, desc="Running batched inference"):
+            input_ids = batch["input_ids"].to(DEVICE)
+            attention_mask = batch["attention_mask"].to(DEVICE)
 
+            outputs = model(input_ids, attention_mask=attention_mask)
+            probs = F.softmax(outputs["logits"], dim=1)
+            yes_probs = probs[:, 1].tolist()
+            all_probs.extend(yes_probs)
+    return all_probs
 
+# Main
+def main(data_path: str, model_path: str, task_type: str):
+    logger = setup_logger()
+    logger.info("Loading and preprocessing data...")
+    df = load_and_preprocess_data(data_path, task_type)
 
-def main():
-    parser = argparse.ArgumentParser(description="Prediction for different tasks")
-    parser.add_argument("--file_path", type=str, required=True, help="Path to fine-tuned model")
-    parser.add_argument("--task_type", type=str, choices=["context_relevancy", "answer_relevancy", "answer_faithfulness"], required=True, help="Task type")
-    parser.add_argument("--log_level", type=str, default="INFO", help="Set the logging level (default: INFO)")
+    logger.info("Loading model and tokenizer...")
+    model, tokenizer = load_model_and_tokenizer(model_path, task_type)
+
+    dataset = InferenceDataset(df["formatted_text"].tolist(), tokenizer)
+    dataloader = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=False)
+
+    logger.info("Generating predictions in batches...")
+    predictions = predict_batch(dataloader, model)
+
+    output_file = f"{task_type}-prediction.csv"
+    logger.info(f"Saving predictions to {output_file}...")
+    with open(output_file, mode='w', newline='') as file:
+        writer = csv.writer(file)
+        writer.writerow(["yes_probability"])
+        for prob in predictions:
+            writer.writerow([prob])
+
+    logger.info("Prediction completed.")
+
+# CLI
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Run prediction on WikiEval using a fine-tuned model")
+    parser.add_argument("--test_data_path", type=str, required=True, help="Path to test CSV")
+    parser.add_argument("--model_path", type=str, required=True, help="Path to model")
+    parser.add_argument("--task_type", type=str, choices=["context_relevancy", "answer_relevancy", "answer_faithfulness", "factual_correctness"], required=True)
     args = parser.parse_args()
 
-    # Setup logger
-    logger = setup_logger()
-    logger.setLevel(args.log_level.upper())
-
-    # Set random seed for reproducibility
-    set_random_seed()
-
-    # Load model and tokenizer
-    logger.info(f"Loading model from {args.file_path}...")
-
-    model, tokenizer = load_model_and_tokenizer(args.file_path, args.task_type)
-
-    # Load and preprocess data
-    logger.info("Loading and preprocessing data...")
-    df = load_and_process_data()
-
-    # Generate predictions directly in the main function
-    logger.info("Generating predictions...")
-    predictions = []
-    with open(f"{args.task_type}-prediction-2.csv", mode='a', newline='') as file:
-        writer = csv.writer(file)
-        for _, row in tqdm(df.iterrows(), total=len(df), desc="Generating Predictions"):
-            yes_probability, prediction = predict_label(row["question"], row["context_v1_new"], row["poor_answer"], args.task_type, model, tokenizer)
-
-            # Write the highest probability value to the CSV file
-            writer.writerow([yes_probability])  # Writing the probability value
-            predictions.append(prediction)
-
-        # Count and display predictions
-        prediction_counts = Counter(predictions)
-        logger.info(f"Prediction counts: {dict(prediction_counts)}")
-
-if __name__ == "__main__":
-    main()
+    main(
+        data_path=args.test_data_path,
+        model_path=args.model_path,
+        task_type=args.task_type
+    )

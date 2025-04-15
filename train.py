@@ -1,108 +1,59 @@
 import torch
 import torch.nn as nn
+import numpy as np
 import pandas as pd
 import re
 import argparse
 from torch.utils.data import DataLoader, TensorDataset
 from torch.optim import AdamW
-from transformers import AutoModel, AutoConfig, AutoTokenizer, get_scheduler, PreTrainedModel
+from transformers import AutoModel, AutoConfig, AutoTokenizer, get_scheduler, PreTrainedModel, AutoModelForSequenceClassification, DebertaForSequenceClassification
+from transformers import LongformerTokenizer, LongformerForSequenceClassification
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import accuracy_score
 from datasets import Dataset
 from tqdm import tqdm
+import yaml
+import random
+from data_loader import DataLoaderClass
+import torch.nn.functional as F
+import logging
 
-# Configuration
-MODEL_NAME = "bert-large-uncased" # "bert-base-uncased", "roberta-large"
-BATCH_SIZE = 8
-NUM_EPOCHS = 10
-LEARNING_RATE = 5e-6
+
+# Load configuration from YAML file
+def load_config(config_path="config.yaml"):
+    with open(config_path, "r") as file:
+        config = yaml.safe_load(file)
+    return config
+
+# Load configuration
+config = load_config("config.yaml")
+
+# Use values from config
+MODEL_NAME = config["model_name"]
+BATCH_SIZE = config["batch_size"]
+NUM_EPOCHS = config["epochs"]
+LEARNING_RATE = float(config["learning_rate"])
+MAX_LENGTH = config["max_length"]
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-# Load and preprocess dataset
-class DataLoaderClass:
-    def __init__(self, file_path, tokenizer, task_type):
-        self.file_path = file_path
-        self.tokenizer = tokenizer
-        self.task_type = task_type
-        self.df = pd.read_csv(file_path)
-        self._preprocess()
-        self._add_labels()
-        self._split_dataset()
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
+set_seed(42)  # Same seed value for reproducibility
 
-    @staticmethod
-    def format_text(question, document, answer, task_type):
-        if task_type == "context_relevancy":
-            instruction = ("You are an expert judge for evaluating question answering systems. "
-                           "Given the following question, document, and answer, you must analyze the provided answer "
-                           "and document before determining whether the answer is relevant for the provided question. \n\n")
-        elif task_type == "answer_faithfulness":
-            instruction = ("You are an expert judge for evaluating question answering systems. "
-                           "Analyze the answer and determine if it is faithful to the document.\n\n")
-        elif task_type == "answer_relevancy":
-            instruction = ("You are an expert judge for evaluating question answering systems. "
-                           "Analyze the answer and determine if it is relevant to the given question and document. \n\n")
-        else:
-            raise ValueError("Invalid task type!")
-
-        cleaned_doc = re.sub(r'\s+', ' ', document.replace("\r", " ").replace("\t", " ").strip())[:512]
-        return f"{instruction}### Question:\n{question}\n### Document:\n{cleaned_doc}\n### Answer:\n{answer}\n### Response:\n"
-
-    def _preprocess(self):
-        self.df["formatted_text"] = self.df.apply(
-            lambda row: self.format_text(row["query"], row["context"], row["answer"], self.task_type),
-            axis=1
-        )
-    def _add_labels(self):
-        # Add label column based on task_type
-        if self.task_type in ["context_relevancy"]:
-            self.df["label"] = self.df["Context_Relevance_Label"].apply(lambda x: 1 if x == "[[Yes]]" else 0)
-        elif self.task_type == "answer_faithfulness":
-            self.df["label"] = self.df["Answer_Faithfulness_Label"].apply(lambda x: 1 if x == "[[Yes]]" else 0)
-        elif self.task_type in ["answer_relevancy"]:
-            self.df["label"] = self.df["Answer_Relevance_Label"].apply(lambda x: 1 if x == "[[Yes]]" else 0)
-        else:
-            raise ValueError("Invalid task type!")
-
-    def _split_dataset(self):
-        # Split dataset
-        train_df, val_df = train_test_split(
-            self.df[["formatted_text", "label"]],
-            test_size=0.3,
-            random_state=42,
-            stratify=self.df["label"]
-        )
-        self.train_dataset = Dataset.from_pandas(train_df)
-        self.val_dataset = Dataset.from_pandas(val_df)
-
-    def _tokenize_function(self, examples):
-        return self.tokenizer(examples["formatted_text"], padding="max_length", truncation=True, max_length=512)
-
-    def _convert_to_tensors(self, tokenized_dataset):
-        return TensorDataset(
-            torch.tensor(tokenized_dataset["input_ids"]),
-            torch.tensor(tokenized_dataset["attention_mask"]),
-            torch.tensor(tokenized_dataset["label"])
-        )
-
-    def get_dataloaders(self):
-        tokenized_train = self.train_dataset.map(self._tokenize_function, batched=True)
-        tokenized_val = self.val_dataset.map(self._tokenize_function, batched=True)
-
-        train_data = self._convert_to_tensors(tokenized_train)
-        val_data = self._convert_to_tensors(tokenized_val)
-
-        train_loader = DataLoader(train_data, batch_size=BATCH_SIZE, shuffle=True)
-        val_loader = DataLoader(val_data, batch_size=BATCH_SIZE, shuffle=False)
-
-        return train_loader, val_loader
-
-# Custom evaluation model for answer relevance/faithfulness/context relevancy
+# Custom evaluation model
 class EvalClassifier(PreTrainedModel):
     def __init__(self, config, task_type):
         super().__init__(config)
 
         # Load model architecture based on config (no weights)
+        #self.model = LongformerForSequenceClassification.from_pretrained(config._name_or_path)
         self.model = AutoModel.from_pretrained(config._name_or_path) 
+        
 
         # Classification head
         self.classifier = nn.Sequential(
@@ -112,23 +63,35 @@ class EvalClassifier(PreTrainedModel):
         )
 
         self.loss_fn = nn.CrossEntropyLoss()
-        self.task_type = task_type
 
     def forward(self, input_ids, attention_mask, labels=None):
         outputs = self.model(input_ids=input_ids, attention_mask=attention_mask)
         pooled_output = outputs.last_hidden_state[:, 0]
         logits = self.classifier(pooled_output)
+       # logits = outputs.logits
 
         #loss = self.loss_fn(logits, labels) if labels is not None else None
         loss = self.loss_fn(logits, labels) if labels is not None else torch.tensor(0.0).to(logits.device)
         return {"loss": loss, "logits": logits}
 
+
+# Logging config
+logging.basicConfig(
+    format='%(asctime)s - %(levelname)s - %(message)s',
+    level=logging.INFO,  # You can change to DEBUG for more details
+    handlers=[
+        logging.FileHandler("training.log"),  # Log to file
+        logging.StreamHandler()               # Also log to console
+    ]
+)
+
 # Trainer Class with EarlyStopping integrated
 class Trainer:
-    def __init__(self, model_name, tokenizer, train_loader, val_loader, task_type, patience=3, delta=0):
+    def __init__(self, model_name, tokenizer, train_loader, val_loader_1, val_loader_2, task_type, patience=3, delta=0):
         self.device = DEVICE
         self.train_loader = train_loader
-        self.val_loader = val_loader
+        self.val_loader_1 = val_loader_1
+        self.val_loader_2 = val_loader_2
         self.tokenizer = tokenizer  # Add tokenizer as an attribute
         self.task_type = task_type  # Save task type
 
@@ -161,6 +124,11 @@ class Trainer:
 
     def train(self):
         self.model.train()
+        # Define the filename
+        results_file = f"result-{self.task_type}.csv"
+        with open(results_file, "w") as f:
+            f.write("Epoch,Total_Loss,Loss_Syn,Acc_Syn,Loss_External,Acc_External\n")  # CSV header
+    
         for epoch in range(NUM_EPOCHS):
             total_loss = 0
             progress_bar = tqdm(self.train_loader, desc=f"Epoch {epoch+1}/{NUM_EPOCHS}")
@@ -178,52 +146,102 @@ class Trainer:
                 total_loss += loss.item()
                 progress_bar.set_postfix(loss=total_loss / (progress_bar.n + 1))
 
-            print(f"Epoch {epoch+1}, Loss: {total_loss:.4f}")
+            logging.info(f"Epoch {epoch+1}, Loss: {total_loss:.4f}")
 
-            # Validation
+            # Validation_Synthetic
             self.model.eval()
-            valid_loss, predictions, true_labels = 0, [], []
+            avg_loss_syn, predictions_syn, true_labels = 0, [], []
             with torch.no_grad():
-                for batch in self.val_loader:
+                for batch in self.val_loader_1:
                     input_ids, attention_mask, labels = [x.to(self.device) for x in batch]
                     outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
-                    valid_loss += outputs["loss"].item()
+                    avg_loss_syn += outputs["loss"].item()
                     preds = torch.argmax(outputs["logits"], dim=-1)
 
-                    predictions.extend(preds.cpu().numpy())
+                    predictions_syn.extend(preds.cpu().numpy())
                     true_labels.extend(labels.cpu().numpy())
 
-            avg_valid_loss = valid_loss / len(self.val_loader)
-            accuracy = accuracy_score(true_labels, predictions)
-            print(f"Validation Loss: {avg_valid_loss:.4f}, Accuracy: {accuracy:.4f}")
+            avg_loss_syn = avg_loss_syn / len(self.val_loader_1)
+            accuracy_syn = accuracy_score(true_labels, predictions_syn)
+            logging.info(f"Validation (Synthetic) Loss: {avg_loss_syn:.4f}, Accuracy: {accuracy_syn:.4f}")
+
+
+            # Define the filename for External validation probabilities
+            agreement_file = f"agreement-{self.task_type}-{epoch}.csv"
+            self.model.eval()
+            external_loss, predictions_external,probability_external, true_labels_external = 0, [], [], []
+            with torch.no_grad():
+                for batch in self.val_loader_2:
+                    input_ids, attention_mask, labels = [x.to(self.device) for x in batch]
+                    outputs = self.model(input_ids=input_ids, attention_mask=attention_mask, labels=labels)
+                    external_loss += outputs["loss"].item()
+                    logits = outputs['logits']
+                    preds = torch.argmax(logits, dim=-1)
+                    probability = F.softmax(logits, dim=1)
+                    predictions_external.extend(preds.cpu().numpy())
+                    probability_external.extend(probability[:, 1].tolist())
+                    true_labels_external.extend(labels.cpu().numpy())
+
+            with open(agreement_file, "w") as f:
+                f.write(f"{probability}\n")  # CSV header
+            avg_loss_external = external_loss / len(self.val_loader_2)
+            accuracy_external = accuracy_score(true_labels_external, predictions_external)
+            logging.info(f"Validation (External) Loss: {avg_loss_external:.4f}, Accuracy: {accuracy_external:.4f}")
+
+            # Append results to file
+            with open(results_file, "a") as f:
+                f.write(f"{epoch+1},{total_loss:.4f},{avg_loss_syn:.4f},{accuracy_syn:.4f},{avg_loss_external:.4f},{accuracy_external:.4f}\n")
+            
+
+
 
             # Check early stopping condition
-            self.early_stopping(avg_valid_loss)
-
-            if self.early_stop:
-                print("Early stopping triggered!")
-                break
+            self.early_stopping(avg_loss_syn + avg_loss_external)
+          #  if self.early_stop:
+          #      print("Early stopping triggered!")
+          #     break
 
         # Save model and tokenizer
         self.model.save_pretrained(f"fine_tuned_{self.task_type}")
         self.tokenizer.save_pretrained(f"fine_tuned_{self.task_type}")
-        print("Model training complete and saved!")
+        logging.info("Model training complete and saved!")
 
 # Main function
-def main():
+def main(synthetic_data_file_path, external_data_file_path, task_type):
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME, use_fast=False, trust_remote_code=True)
+
+    data_loader = DataLoaderClass(
+        synthetic_data_file_path=synthetic_data_file_path,
+        external_data_file_path=external_data_file_path,
+        tokenizer=tokenizer,
+        task_type=task_type,
+        config=config
+    )
+
+    train_loader, val_loader_syn, val_loader_external = data_loader.get_dataloaders()
+
+    trainer = Trainer(
+        model_name=MODEL_NAME,
+        tokenizer=tokenizer,
+        train_loader=train_loader,
+        val_loader_1=val_loader_syn,
+        val_loader_2=val_loader_external,
+        task_type=task_type
+    )
+
+    trainer.train()
+
+
+if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Fine-tune a model for different tasks")
-    parser.add_argument("--file_path", type=str, required=True, help="Path to the CSV dataset")
-    parser.add_argument("--task_type", type=str, choices=["context_relevancy","answer_faithfulness", "answer_relevancy"], required=True, 
+    parser.add_argument("--synthetic_data_file_path", type=str, required=True, help="Path to the CSV dataset")
+    parser.add_argument("--external_data_file_path", type=str, required=True, help="Path to the CSV dataset")
+    parser.add_argument("--task_type", type=str, choices=["context_relevancy", "answer_faithfulness", "answer_relevancy", "factual_correctness"], required=True,
                         help="The task to fine-tune the model for")
     args = parser.parse_args()
 
-    tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-    data_loader = DataLoaderClass(file_path=args.file_path, tokenizer=tokenizer, task_type=args.task_type)
-    train_loader, val_loader = data_loader.get_dataloaders()
-
-    # Pass the tokenizer and task type into the Trainer
-    trainer = Trainer(model_name=MODEL_NAME, tokenizer=tokenizer, train_loader=train_loader, val_loader=val_loader, task_type=args.task_type)
-    trainer.train()
-
-if __name__ == "__main__":
-    main()
+    main(
+        synthetic_data_file_path=args.synthetic_data_file_path,
+        external_data_file_path=args.external_data_file_path,
+        task_type=args.task_type
+    )
